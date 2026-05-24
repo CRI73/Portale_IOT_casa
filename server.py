@@ -5,7 +5,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 
 
 HOST = "127.0.0.1"
@@ -65,7 +65,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self.end_headers()
             while True:
-                event = events.get()
+                try:
+                    event = events.get(timeout=2)
+                except Empty:
+                    event = {"topic": "__heartbeat__", "payload": "{}", "ts": time.time()}
                 data = json.dumps(event)
                 try:
                     self.wfile.write(f"data: {data}\n\n".encode("utf-8"))

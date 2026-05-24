@@ -58,6 +58,12 @@
       background: rgba(32, 36, 44, 0.74);
       box-shadow: inset 0 1px rgba(255,255,255,0.08), 0 12px 24px rgba(0,0,0,0.22);
     }
+    .badge.offline {
+      border-color: rgba(255, 96, 96, 0.54);
+      color: #ffd0d0;
+      background: rgba(88, 36, 36, 0.72);
+      box-shadow: inset 0 1px rgba(255,255,255,0.08), 0 12px 24px rgba(255,96,96,0.12);
+    }
     .grid {
       display: grid;
       grid-template-columns: 360px 1fr;
@@ -345,7 +351,7 @@
     </div>
     <div class="header-actions">
       <button class="ghost" id="cancelChanges" onclick="cancelPending()" disabled>Annulla modifiche</button>
-      <button class="primary" id="sendAll" onclick="sendPending()" disabled>Aggiorna P4</button>
+      <button class="primary" id="sendAll" onclick="sendPending()" disabled>Aggiorna impianto</button>
       <div class="badge" id="status">in ascolto...</div>
     </div>
   </header>
@@ -390,7 +396,7 @@
       <span>MQTT su thermocode/2101</span>
     </div>
     <div class="footer-right">
-      <span>P4 2101</span>
+      <span>Impianto 2101</span>
       <span>C3 1201</span>
       <span>A16 11130</span>
     </div>
@@ -399,7 +405,7 @@
   <div class="overlay" id="syncOverlay">
     <div class="sync-card">
       <div class="spinner"></div>
-      <div class="sync-title">Allineo il P4</div>
+      <div class="sync-title">Allineo l'impianto</div>
       <div class="sync-subtitle">Invio modifiche e attendo conferma MQTT</div>
     </div>
   </div>
@@ -408,6 +414,12 @@
     const raw = {};
     const statusEl = document.getElementById("status");
     const draft = { system: null, zones: new Map() };
+    const P4_OFFLINE_TIMEOUT_MS = 6500;
+    let p4Online = false;
+    let serverOnline = false;
+    let lastP4MessageAt = 0;
+    let eventSource = null;
+    let reconnectTimer = null;
     let syncing = false;
     let syncDeadline = 0;
     let actuatorExpanded = false;
@@ -540,12 +552,20 @@
 
     function updatePendingUi() {
       const count = draft.zones.size + (draft.system !== null ? 1 : 0);
-      document.getElementById("sendAll").disabled = !hasPending() || syncing;
+      const online = p4Online && serverOnline;
+      document.getElementById("sendAll").disabled = !hasPending() || syncing || !online;
       document.getElementById("cancelChanges").disabled = !hasPending() || syncing;
       document.getElementById("systemPending").textContent =
         draft.system === null ? "" : "Modifica impianto pronta da inviare";
-      statusEl.textContent = syncing ? "allineamento..." :
-        count > 0 ? `${count} modifiche da inviare` : "live";
+      statusEl.classList.toggle("offline", !online);
+      if (!serverOnline) {
+        statusEl.textContent = "offline";
+      } else if (!p4Online) {
+        statusEl.textContent = "IMPIANTO offline";
+      } else {
+        statusEl.textContent = syncing ? "allineamento..." :
+          count > 0 ? `${count} modifiche da inviare` : "live";
+      }
     }
 
     function cancelPending() {
@@ -575,7 +595,7 @@
     }
 
     async function sendPending() {
-      if (!hasPending() || syncing) return;
+      if (!hasPending() || syncing || !p4Online || !serverOnline) return;
       const commands = [];
       if (draft.system !== null) {
         commands.push({ action: "system", enabled: draft.system });
@@ -714,28 +734,92 @@
       updatePendingUi();
     }
 
+    function markP4Message() {
+      lastP4MessageAt = Date.now();
+      p4Online = true;
+      serverOnline = true;
+    }
+
+    function updateOnlineWatchdog() {
+      const now = Date.now();
+      if (!lastP4MessageAt || now - lastP4MessageAt > P4_OFFLINE_TIMEOUT_MS) {
+        p4Online = false;
+        if (syncing) {
+          syncing = false;
+          document.getElementById("syncOverlay").classList.remove("visible");
+        }
+      }
+      updatePendingUi();
+    }
+
     fetch("/latest")
       .then(r => r.json())
       .then(data => {
         Object.assign(raw, data);
         if (Object.keys(data).length > 0) {
+          markP4Message();
           document.getElementById("updated").textContent =
             new Date().toLocaleTimeString("it-IT");
         }
         render();
       });
 
-    const source = new EventSource("/events");
-    source.onmessage = (event) => {
+    function handleEventMessage(event) {
       const msg = JSON.parse(event.data);
+      serverOnline = true;
+      if (msg.topic === "__heartbeat__") {
+        updateOnlineWatchdog();
+        return;
+      }
       raw[msg.topic] = msg.payload;
+      if (msg.topic === "thermocode/2101/state" ||
+          msg.topic === "thermocode/2101/zones" ||
+          msg.topic === "thermocode/2101/sensors") {
+        markP4Message();
+      }
       document.getElementById("updated").textContent = new Date().toLocaleTimeString("it-IT");
       render();
       finishSyncIfReady();
-    };
-    source.onerror = () => {
-      statusEl.textContent = "disconnesso";
-    };
+    }
+
+    function scheduleReconnect() {
+      if (reconnectTimer) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectEvents();
+      }, 1500);
+    }
+
+    function connectEvents() {
+      if (eventSource) {
+        eventSource.close();
+      }
+      eventSource = new EventSource("/events");
+      eventSource.onopen = () => {
+        serverOnline = true;
+        updatePendingUi();
+      };
+      eventSource.onmessage = handleEventMessage;
+      eventSource.onerror = () => {
+        if (eventSource) {
+          eventSource.close();
+          eventSource = null;
+        }
+        serverOnline = false;
+        p4Online = false;
+        updatePendingUi();
+        scheduleReconnect();
+      };
+    }
+
+    connectEvents();
+    window.addEventListener("online", connectEvents);
+    window.addEventListener("offline", () => {
+      serverOnline = false;
+      p4Online = false;
+      updatePendingUi();
+    });
+    setInterval(updateOnlineWatchdog, 1000);
   </script>
 </body>
 </html>
